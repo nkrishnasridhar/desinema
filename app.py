@@ -39,7 +39,11 @@ SHORT_VOWEL_RE = re.compile(
     r"(?<=[bcdfghjklmnpqrstvwxyz])[iu](?=[bcdfghjklmnpqrstvwxyz])",
     re.IGNORECASE,
 )
-CDN_HOST = "cdn1.einthusan.io"
+CDN_HOSTS = (
+    "cdn2.einthusan.io",
+    "cdn3.einthusan.io",
+    "cdn4.einthusan.io",
+)
 SIGNED_URL_SKEW_SECONDS = 30
 FORWARD_STREAM_HEADERS = {
     "content-type",
@@ -846,7 +850,7 @@ def signed_mp4_from_link(raw_link):
     signed = urlunparse(
         (
             "https",
-            CDN_HOST,
+            CDN_HOSTS[0],
             parsed.path,
             "",
             urlencode({"e": expires_values[0], "md5": signature_values[0]}),
@@ -854,6 +858,22 @@ def signed_mp4_from_link(raw_link):
         )
     )
     return signed, expires
+
+
+def cdn_url_for_host(url, host):
+    parsed = urlparse(url)
+    return urlunparse((parsed.scheme or "https", host, parsed.path, "", parsed.query, ""))
+
+
+def cdn_host_candidates(url):
+    current = urlparse(url).hostname
+    hosts = []
+    if current in CDN_HOSTS:
+        hosts.append(current)
+    for host in CDN_HOSTS:
+        if host not in hosts:
+            hosts.append(host)
+    return [cdn_url_for_host(url, host) for host in hosts]
 
 
 def fetch_signed_mp4(movie_id):
@@ -904,31 +924,46 @@ def open_cdn_stream(movie_id, range_header):
     url = resolve_signed_url(movie_id)
     refreshed = False
     while True:
-        headers = dict(headers_base)
-        if range_header:
-            headers["Range"] = range_header
-        try:
-            response = requests.get(
-                url,
-                headers=headers,
-                stream=True,
-                timeout=(10, 60),
-            )
-        except requests.RequestException:
-            if refreshed:
-                raise
-            url = resolve_signed_url(movie_id, force_refresh=True)
-            refreshed = True
-            continue
-        if response.status_code in (200, 206, 416):
+        last_response = None
+        signature_rejected = False
+        for candidate in cdn_host_candidates(url):
+            headers = dict(headers_base)
+            if range_header:
+                headers["Range"] = range_header
+            try:
+                response = requests.get(
+                    candidate,
+                    headers=headers,
+                    stream=True,
+                    timeout=(10, 60),
+                )
+            except requests.RequestException:
+                continue
+            if response.status_code in (200, 206, 416):
+                cached = _cdn_url_cache.get(movie_id)
+                expires = cached["expires"] if cached else None
+                if expires is None:
+                    expires_values = parse_qs(urlparse(candidate).query).get("e") or []
+                    expires = int(expires_values[0]) if expires_values else 0
+                remember_signed_url(movie_id, candidate, expires)
+                return response
+            response.close()
+            last_response = response
+            if response.status_code == 403:
+                signature_rejected = True
+                break
+            if response.status_code == 404:
+                continue
+            _cdn_url_cache.pop(movie_id, None)
             return response
-        response.close()
         _cdn_url_cache.pop(movie_id, None)
-        if response.status_code in (403, 404) and not refreshed:
+        if not refreshed and (signature_rejected or last_response is None or last_response.status_code == 404):
             url = resolve_signed_url(movie_id, force_refresh=True)
             refreshed = True
             continue
-        return response
+        if last_response is not None:
+            return last_response
+        raise requests.RequestException("Failed to reach the video CDN.")
 
 
 def parse_language():
