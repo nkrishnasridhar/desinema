@@ -8,6 +8,7 @@ const playerPanel = document.getElementById("player-panel");
 const nowPlaying = document.getElementById("now-playing");
 
 const VjsButton = videojs.getComponent("Button");
+const DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
 
 class DownloadButton extends VjsButton {
   constructor(player, options) {
@@ -16,19 +17,40 @@ class DownloadButton extends VjsButton {
     this.controlText("Download");
   }
 
-  handleClick() {
+  async handleClick() {
     if (!currentMovie || !currentMovie.id) {
       return;
     }
-    const filename = downloadFilename(currentMovie);
-    const params = new URLSearchParams({ download: "1", filename });
-    const link = document.createElement("a");
-    link.href = `${proxyUrl(currentMovie.id)}?${params}`;
-    link.download = filename;
-    link.rel = "noopener";
-    document.body.append(link);
-    link.click();
-    link.remove();
+    const movie = currentMovie;
+    if (typeof window.showSaveFilePicker !== "function") {
+      fallbackDownload(movie);
+      return;
+    }
+    let handle;
+    try {
+      handle = await window.showSaveFilePicker({
+        suggestedName: downloadFilename(movie),
+        types: [
+          {
+            description: "MP4 video",
+            accept: { "video/mp4": [".mp4"] },
+          },
+        ],
+      });
+    } catch (error) {
+      if (error && error.name === "AbortError") {
+        return;
+      }
+      fallbackDownload(movie);
+      return;
+    }
+    setStatus("Downloading…");
+    try {
+      await writeDownload(handle, await playbackSrc(movie.id));
+      setStatus("");
+    } catch {
+      setStatus("Download failed.", true);
+    }
   }
 }
 
@@ -143,6 +165,7 @@ let playbillCreditTimer = 0;
 let playbillCreditFadeTimer = 0;
 let playbillCreditFetch = 0;
 let usingProxy = false;
+let playbackRequest = 0;
 let lastResults = [];
 let lastSearchQuery = "";
 let currentTab = "home";
@@ -213,6 +236,74 @@ function tpFromCalendar(month, year) {
 
 function proxyUrl(movieId) {
   return `/api/stream/${encodeURIComponent(movieId)}`;
+}
+
+function fallbackDownload(movie) {
+  const filename = downloadFilename(movie);
+  const params = new URLSearchParams({ download: "1", filename });
+  const link = document.createElement("a");
+  link.href = `${proxyUrl(movie.id)}?${params}`;
+  link.download = filename;
+  link.rel = "noopener";
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+async function playbackSrc(movieId) {
+  const response = await fetch(`${proxyUrl(movieId)}?ticket=1`);
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok || !payload || !payload.src) {
+    throw new Error(payload && payload.error ? payload.error : "Video failed to load.");
+  }
+  return payload.src;
+}
+
+async function writeDownload(handle, src) {
+  const writable = await handle.createWritable();
+  try {
+    let start = 0;
+    let total = null;
+    while (total === null || start < total) {
+      const end = start + DOWNLOAD_CHUNK_BYTES - 1;
+      const response = await fetch(src, {
+        headers: { Range: `bytes=${start}-${end}` },
+      });
+      if (response.status === 416) {
+        break;
+      }
+      if (response.status !== 206 && response.status !== 200) {
+        throw new Error("Download failed.");
+      }
+      const buffer = await response.arrayBuffer();
+      if (buffer.byteLength === 0) {
+        break;
+      }
+      await writable.write(buffer);
+      if (response.status === 200) {
+        break;
+      }
+      const match = /bytes (\d+)-(\d+)\/(\d+)/i.exec(response.headers.get("content-range") || "");
+      if (!match) {
+        throw new Error("Download failed.");
+      }
+      total = Number(match[3]);
+      start = Number(match[2]) + 1;
+    }
+    await writable.close();
+  } catch (error) {
+    try {
+      await writable.abort();
+    } catch {
+      // The stream is already closed when the browser rejects the write.
+    }
+    throw error;
+  }
 }
 
 function downloadFilename(movie) {
@@ -413,7 +504,23 @@ function playMovie(movie) {
     nowPlaying.append(ratingsBlock);
   }
   highlightSelected(movie.id);
-  startPlayback(proxyUrl(movie.id));
+  if (!player.paused()) {
+    player.pause();
+  }
+  const requestId = ++playbackRequest;
+  playbackSrc(movie.id)
+    .then((src) => {
+      if (requestId !== playbackRequest) {
+        return;
+      }
+      startPlayback(src);
+    })
+    .catch(() => {
+      if (requestId !== playbackRequest) {
+        return;
+      }
+      setStatus("Video failed to load.", true);
+    });
   requestAnimationFrame(() => {
     placePlayerInVisibleList();
     playerPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -1326,7 +1433,21 @@ player.on("error", () => {
   }
   if (!usingProxy) {
     usingProxy = true;
-    startPlayback(proxyUrl(currentMovie.id));
+    const movie = currentMovie;
+    const requestId = ++playbackRequest;
+    playbackSrc(movie.id)
+      .then((src) => {
+        if (requestId !== playbackRequest || currentMovie !== movie) {
+          return;
+        }
+        startPlayback(src);
+      })
+      .catch(() => {
+        if (requestId !== playbackRequest) {
+          return;
+        }
+        setStatus("Video failed to load.", true);
+      });
     return;
   }
   setStatus("Video failed to load.", true);

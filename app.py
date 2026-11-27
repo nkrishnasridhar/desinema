@@ -45,6 +45,12 @@ CDN_HOSTS = (
     "cdn4.einthusan.io",
 )
 SIGNED_URL_SKEW_SECONDS = 30
+STREAM_WINDOW_BYTES = 2 * 1024 * 1024
+EDGE_CACHE_CONTROL = "public, s-maxage=300, stale-while-revalidate=1800"
+_SINGLE_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$", re.IGNORECASE)
+_CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+# Einthusan puts a base64 md5 in the query, not a 32-character hex digest.
+_MD5_RE = re.compile(r"^[A-Za-z0-9+/=_-]{8,128}$")
 FORWARD_STREAM_HEADERS = {
     "content-type",
     "content-length",
@@ -915,13 +921,202 @@ def resolve_signed_url(movie_id, force_refresh=False):
     return url
 
 
-def open_cdn_stream(movie_id, range_header):
+def valid_cdn_path(path):
+    if not isinstance(path, str) or not path or len(path) > 1024:
+        return False
+    if not path.startswith("/") or path.startswith("//"):
+        return False
+    if any(segment == ".." for segment in path.split("/")):
+        return False
+    for char in path:
+        if char in "\\?#\r\n\x00 @":
+            return False
+        if ord(char) < 32 or ord(char) == 127:
+            return False
+    return True
+
+
+def signed_url_from_parts(path, expires_raw, signature):
+    if not expires_raw.isdigit() or len(expires_raw) > 12:
+        raise ValueError("Invalid video URL.")
+    if not _MD5_RE.fullmatch(signature):
+        raise ValueError("Invalid video URL.")
+    if not valid_cdn_path(path):
+        raise ValueError("Invalid video URL.")
+    signed = urlunparse(
+        (
+            "https",
+            CDN_HOSTS[0],
+            path,
+            "",
+            urlencode({"e": expires_raw, "md5": signature}),
+            "",
+        )
+    )
+    return signed, int(expires_raw)
+
+
+def ticket_from_request():
+    expires_raw = (request.args.get("e") or "").strip()
+    signature = (request.args.get("md5") or "").strip()
+    path = request.args.get("path") or ""
+    if not expires_raw and not signature and not path:
+        return None
+    if not expires_raw or not signature or not path:
+        raise ValueError("Invalid video URL.")
+    return signed_url_from_parts(path, expires_raw, signature)
+
+
+def stream_src_for(movie_id, signed_url):
+    parsed = urlparse(signed_url)
+    query = parse_qs(parsed.query)
+    expires_raw = (query.get("e") or [""])[0]
+    signature = (query.get("md5") or [""])[0]
+    signed_url_from_parts(parsed.path, expires_raw, signature)
+    return "/api/stream/{}?{}".format(
+        quote(movie_id),
+        urlencode({"e": expires_raw, "md5": signature, "path": parsed.path}),
+    )
+
+
+def clamp_playback_range(range_header):
+    """Return the upstream Range, the most bytes to send, and the window start.
+
+    An open or oversized range becomes a 2 MB window. A short suffix range is
+    kept so the player can read the end of the file. max_bytes is None when the
+    body should be forwarded unchanged.
+    """
+    if not range_header:
+        return None, None, None
+    header = range_header.strip()
+    if "," in header:
+        return header, None, None
+    match = _SINGLE_RANGE_RE.fullmatch(header)
+    if not match:
+        return header, None, None
+    start_s, end_s = match.group(1), match.group(2)
+    if start_s == "" and end_s == "":
+        return header, None, None
+    if start_s == "":
+        try:
+            suffix = int(end_s)
+        except ValueError:
+            return header, None, None
+        if suffix <= 0:
+            return header, None, None
+        if suffix <= STREAM_WINDOW_BYTES:
+            return header, suffix, None
+        return f"bytes=-{STREAM_WINDOW_BYTES}", STREAM_WINDOW_BYTES, None
+    try:
+        start = int(start_s)
+    except ValueError:
+        return header, None, None
+    if start < 0:
+        return header, None, None
+    if end_s == "":
+        end = start + STREAM_WINDOW_BYTES - 1
+        return f"bytes={start}-{end}", STREAM_WINDOW_BYTES, start
+    try:
+        end = int(end_s)
+    except ValueError:
+        return header, None, None
+    if end < start:
+        return header, None, None
+    length = end - start + 1
+    if length <= STREAM_WINDOW_BYTES:
+        return header, length, start
+    end = start + STREAM_WINDOW_BYTES - 1
+    return f"bytes={start}-{end}", STREAM_WINDOW_BYTES, start
+
+
+def _header_key(headers, name):
+    folded = name.lower()
+    for key in headers:
+        if key.lower() == folded:
+            return key
+    return None
+
+
+def _header_value(headers, name):
+    key = _header_key(headers, name)
+    if key is None:
+        return None
+    return headers[key]
+
+
+def _set_header(headers, name, value):
+    key = _header_key(headers, name)
+    if key is not None and key != name:
+        del headers[key]
+    headers[name] = value
+
+
+def _content_range_parts(value):
+    if not value:
+        return None
+    match = _CONTENT_RANGE_RE.fullmatch(value.strip())
+    if not match:
+        return None
+    start = int(match.group(1))
+    end = int(match.group(2))
+    if end < start:
+        return None
+    total_raw = match.group(3)
+    total = None if total_raw == "*" else int(total_raw)
+    return start, end, total
+
+
+def _format_content_range(start, end, total):
+    total_text = "*" if total is None else str(total)
+    return f"bytes {start}-{end}/{total_text}"
+
+
+def fit_stream_headers(response_headers, status, max_bytes, range_start):
+    """Keep a clamped playback response a finished window, not an open stream."""
+    if max_bytes is None or status not in (200, 206):
+        return status
+    length_raw = _header_value(response_headers, "content-length")
+    content_length = None
+    if length_raw and length_raw.strip().isdigit():
+        content_length = int(length_raw.strip())
+    if status == 206:
+        parts = _content_range_parts(_header_value(response_headers, "content-range"))
+        if parts is None:
+            if content_length is not None and content_length > max_bytes:
+                _set_header(response_headers, "Content-Length", str(max_bytes))
+            return status
+        start, end, total = parts
+        if end - start + 1 <= max_bytes:
+            return status
+        end = start + max_bytes - 1
+        _set_header(response_headers, "Content-Range", _format_content_range(start, end, total))
+        _set_header(response_headers, "Content-Length", str(max_bytes))
+        return 206
+    if range_start != 0 or content_length is None or content_length <= max_bytes:
+        return status
+    _set_header(
+        response_headers,
+        "Content-Range",
+        _format_content_range(0, max_bytes - 1, content_length),
+    )
+    _set_header(response_headers, "Content-Length", str(max_bytes))
+    return 206
+
+
+def open_cdn_stream(movie_id, range_header, preset=None):
     headers_base = {
         "User-Agent": REQUEST_HEADERS["User-Agent"],
         "Referer": f"{EINTHUSAN_ORIGIN}/",
         "Accept": "*/*",
     }
-    url = resolve_signed_url(movie_id)
+    preset_url = None
+    preset_expires = None
+    if preset:
+        preset_url, preset_expires = preset
+    if preset_url and preset_expires > time.time() + SIGNED_URL_SKEW_SECONDS:
+        url = preset_url
+    else:
+        url = resolve_signed_url(movie_id, force_refresh=bool(preset_url))
     refreshed = False
     while True:
         last_response = None
@@ -964,6 +1159,21 @@ def open_cdn_stream(movie_id, range_header):
         if last_response is not None:
             return last_response
         raise requests.RequestException("Failed to reach the video CDN.")
+
+
+def json_response(payload, status=200, cache=False):
+    response = jsonify(payload)
+    response.status_code = status
+    if cache and status < 400:
+        response.headers["Cache-Control"] = EDGE_CACHE_CONTROL
+    return response
+
+
+def no_store(payload, status):
+    response = jsonify(payload)
+    response.status_code = status
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def parse_language():
@@ -1022,7 +1232,7 @@ def featured():
         return jsonify({"results": [], "error": str(exc)}), 502
 
     enrich_movie_posters(results, lang)
-    return jsonify({"results": results})
+    return json_response({"results": results}, cache=True)
 
 
 @app.route("/api/latest")
@@ -1047,13 +1257,14 @@ def latest():
         return jsonify({"results": [], "error": str(exc)}), 502
 
     enrich_movie_posters(results, lang)
-    return jsonify(
+    return json_response(
         {
             "results": results,
             "page": page,
             "has_next": has_next,
             "has_prev": page > 1,
-        }
+        },
+        cache=True,
     )
 
 
@@ -1082,14 +1293,15 @@ def top():
         return jsonify({"results": [], "error": str(exc)}), 502
 
     enrich_movie_posters(results, lang)
-    return jsonify(
+    return json_response(
         {
             "results": results,
             "page": page,
             "has_next": has_next,
             "has_prev": page > 1,
             "tp": tp,
-        }
+        },
+        cache=True,
     )
 
 
@@ -1118,14 +1330,15 @@ def pick():
         return jsonify({"results": [], "error": str(exc)}), 502
 
     enrich_movie_posters(results, lang)
-    return jsonify(
+    return json_response(
         {
             "results": results,
             "page": page,
             "has_next": has_next,
             "has_prev": page > 1,
             **filters,
-        }
+        },
+        cache=True,
     )
 
 
@@ -1147,7 +1360,7 @@ def search():
         return jsonify({"results": [], "error": str(exc)}), 502
 
     enrich_movie_posters(results, lang)
-    return jsonify({"results": results})
+    return json_response({"results": results}, cache=True)
 
 
 @app.route("/api/tmdb/credits/<int:tmdb_id>")
@@ -1155,9 +1368,9 @@ def tmdb_credits(tmdb_id):
     if tmdb_id < 1:
         return jsonify({"credits": [], "error": "Invalid id."}), 400
     if not tmdb_configured():
-        return jsonify({"credits": []})
+        return json_response({"credits": []}, cache=True)
     if tmdb_id in _tmdb_credits_cache:
-        return jsonify({"credits": _tmdb_credits_cache[tmdb_id]})
+        return json_response({"credits": _tmdb_credits_cache[tmdb_id]}, cache=True)
 
     credits = []
     try:
@@ -1167,24 +1380,45 @@ def tmdb_credits(tmdb_id):
         credits = []
 
     _tmdb_credits_cache[tmdb_id] = credits
-    return jsonify({"credits": credits})
+    return json_response({"credits": credits}, cache=True)
 
 
 @app.route("/api/stream/<movie_id>")
 def stream_movie(movie_id):
     if not MOVIE_ID_RE.fullmatch(movie_id):
-        return jsonify({"error": "Invalid movie id."}), 400
+        return no_store({"error": "Invalid movie id."}, 400)
+
+    if request.args.get("ticket") == "1":
+        try:
+            src = stream_src_for(movie_id, resolve_signed_url(movie_id))
+        except ValueError:
+            return no_store({"error": "Video file was not found on the CDN."}, 404)
+        except requests.RequestException:
+            return no_store({"error": "Failed to reach the video CDN."}, 502)
+        return no_store({"src": src}, 200)
 
     try:
-        upstream = open_cdn_stream(movie_id, request.headers.get("Range"))
+        preset = ticket_from_request()
     except ValueError:
-        return jsonify({"error": "Video file was not found on the CDN."}), 404
+        return no_store({"error": "Invalid video URL."}, 400)
+
+    download = request.args.get("download") == "1"
+    range_header = request.headers.get("Range")
+    max_bytes = None
+    range_start = None
+    if not download:
+        range_header, max_bytes, range_start = clamp_playback_range(range_header)
+
+    try:
+        upstream = open_cdn_stream(movie_id, range_header, preset)
+    except ValueError:
+        return no_store({"error": "Video file was not found on the CDN."}, 404)
     except requests.RequestException:
-        return jsonify({"error": "Failed to reach the video CDN."}), 502
+        return no_store({"error": "Failed to reach the video CDN."}, 502)
 
     if upstream.status_code not in (200, 206, 416):
         upstream.close()
-        return jsonify({"error": "Video file was not found on the CDN."}), 404
+        return no_store({"error": "Video file was not found on the CDN."}, 404)
 
     response_headers = {}
     for key, value in upstream.headers.items():
@@ -1195,7 +1429,7 @@ def stream_movie(movie_id):
         response_headers["Accept-Ranges"] = "bytes"
     if "content-type" not in lower_keys:
         response_headers["Content-Type"] = "video/mp4"
-    if request.args.get("download") == "1":
+    if download:
         raw_name = UNSAFE_FILENAME_RE.sub("", (request.args.get("filename") or "").strip()).strip(" .")
         if not raw_name:
             raw_name = f"D{movie_id}"
@@ -1207,18 +1441,31 @@ def stream_movie(movie_id):
         response_headers["Content-Disposition"] = (
             f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(raw_name)}'
         )
+    status = fit_stream_headers(response_headers, upstream.status_code, max_bytes, range_start)
+    response_headers["Cache-Control"] = "no-store"
 
     def generate():
+        remaining = max_bytes if status == 206 else None
         try:
             for chunk in upstream.iter_content(chunk_size=256 * 1024):
-                if chunk:
+                if not chunk:
+                    continue
+                if remaining is None:
                     yield chunk
+                    continue
+                if remaining <= 0:
+                    break
+                if len(chunk) > remaining:
+                    yield chunk[:remaining]
+                    break
+                remaining -= len(chunk)
+                yield chunk
         finally:
             upstream.close()
 
     return Response(
         stream_with_context(generate()),
-        status=upstream.status_code,
+        status=status,
         headers=response_headers,
     )
 
