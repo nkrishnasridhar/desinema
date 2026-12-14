@@ -1,5 +1,7 @@
+import json
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
@@ -45,6 +47,10 @@ CDN_HOSTS = (
     "cdn4.einthusan.io",
 )
 SIGNED_URL_SKEW_SECONDS = 30
+JSON_CACHE_CONTROL = "private, max-age=300"
+LIST_CACHE_TTL = 10 * 60
+# Einthusan puts a base64 md5 in the query, not a 32-character hex digest.
+_MD5_RE = re.compile(r"^[A-Za-z0-9+/=_-]{8,128}$")
 FORWARD_STREAM_HEADERS = {
     "content-type",
     "content-length",
@@ -54,6 +60,11 @@ FORWARD_STREAM_HEADERS = {
 _cdn_url_cache = {}
 _tmdb_poster_cache = {}
 _tmdb_credits_cache = {}
+_tmdb_lock = threading.Lock()
+_list_cache = {}
+_list_cache_lock = threading.Lock()
+_thread_local = threading.local()
+TMDB_DISK_CACHE = Path(__file__).resolve().parent / ".cache" / "tmdb.json"
 TMDB_SEARCH_URL = "https://api.themoviedb.org/3/search/movie"
 TMDB_DISCOVER_URL = "https://api.themoviedb.org/3/discover/movie"
 TMDB_MOVIE_IMAGES_URL = "https://api.themoviedb.org/3/movie/{movie_id}/images"
@@ -347,11 +358,19 @@ def tmdb_auth():
     return headers, params
 
 
+def http_session():
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        _thread_local.session = session
+    return session
+
+
 def tmdb_get(url, extra_params=None):
     headers, params = tmdb_auth()
     if extra_params:
         params = {**params, **extra_params}
-    response = requests.get(url, params=params, headers=headers, timeout=TMDB_TIMEOUT)
+    response = http_session().get(url, params=params, headers=headers, timeout=TMDB_TIMEOUT)
     response.raise_for_status()
     return response.json()
 
@@ -631,13 +650,82 @@ def tmdb_cache_key(title, year, lang):
     return (normalize_title(title), str(year or ""), lang)
 
 
+def poster_disk_key(key):
+    title, year, lang = key
+    return "\n".join((title, year, lang))
+
+
+def tmdb_meta_from_cached(value):
+    if isinstance(value, dict):
+        return value
+    return {"poster": value, "overview": None, "tmdb_id": None}
+
+
+def save_tmdb_cache():
+    posters = {}
+    for key, value in _tmdb_poster_cache.items():
+        if not (isinstance(key, tuple) and len(key) == 3):
+            continue
+        meta = tmdb_meta_from_cached(value)
+        posters[poster_disk_key(key)] = {
+            "poster": meta.get("poster"),
+            "overview": meta.get("overview"),
+            "tmdb_id": meta.get("tmdb_id"),
+        }
+    credits = {}
+    for movie_id, items in _tmdb_credits_cache.items():
+        if isinstance(items, list):
+            credits[str(movie_id)] = items
+    TMDB_DISK_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = TMDB_DISK_CACHE.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps({"posters": posters, "credits": credits}, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(TMDB_DISK_CACHE)
+
+
+def load_tmdb_cache():
+    if not TMDB_DISK_CACHE.is_file():
+        return
+    try:
+        payload = json.loads(TMDB_DISK_CACHE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    posters = payload.get("posters")
+    if isinstance(posters, dict):
+        for raw_key, meta in posters.items():
+            if not isinstance(raw_key, str) or not isinstance(meta, dict):
+                continue
+            parts = raw_key.split("\n")
+            if len(parts) != 3:
+                continue
+            _tmdb_poster_cache[(parts[0], parts[1], parts[2])] = {
+                "poster": meta.get("poster"),
+                "overview": meta.get("overview"),
+                "tmdb_id": meta.get("tmdb_id"),
+            }
+    credits = payload.get("credits")
+    if isinstance(credits, dict):
+        for raw_id, items in credits.items():
+            if not isinstance(items, list):
+                continue
+            try:
+                movie_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if movie_id < 1:
+                continue
+            _tmdb_credits_cache[movie_id] = items
+
+
+load_tmdb_cache()
+
+
 def lookup_tmdb_metadata(title, year, lang):
     key = tmdb_cache_key(title, year, lang)
-    if key in _tmdb_poster_cache:
-        cached = _tmdb_poster_cache[key]
-        if isinstance(cached, dict):
-            return cached
-        return {"poster": cached, "overview": None, "tmdb_id": None}
+    with _tmdb_lock:
+        if key in _tmdb_poster_cache:
+            return tmdb_meta_from_cached(_tmdb_poster_cache[key])
 
     meta = {"poster": None, "overview": None, "tmdb_id": None}
     try:
@@ -646,7 +734,14 @@ def lookup_tmdb_metadata(title, year, lang):
     except (requests.RequestException, ValueError, TypeError, KeyError):
         pass
 
-    _tmdb_poster_cache[key] = meta
+    with _tmdb_lock:
+        if key in _tmdb_poster_cache:
+            return tmdb_meta_from_cached(_tmdb_poster_cache[key])
+        _tmdb_poster_cache[key] = meta
+        try:
+            save_tmdb_cache()
+        except OSError:
+            pass
     return meta
 
 
@@ -736,22 +831,24 @@ def summarize_tmdb_credits(payload):
     return credits
 
 
+_poster_executor = ThreadPoolExecutor(max_workers=TMDB_WORKERS)
+
+
 def enrich_movie_posters(movies, lang):
     if not movies or not tmdb_configured():
         return movies
 
-    with ThreadPoolExecutor(max_workers=TMDB_WORKERS) as executor:
-        futures = [executor.submit(apply_tmdb_poster, movie, lang) for movie in movies]
-        for future in as_completed(futures):
-            try:
-                future.result()
-            except Exception:
-                continue
+    futures = [_poster_executor.submit(apply_tmdb_poster, movie, lang) for movie in movies]
+    for future in as_completed(futures):
+        try:
+            future.result()
+        except Exception:
+            continue
     return movies
 
 
 def fetch_html(url, params, empty_message):
-    response = requests.get(
+    response = http_session().get(
         url,
         params=params,
         headers=REQUEST_HEADERS,
@@ -764,76 +861,107 @@ def fetch_html(url, params, empty_message):
     return html
 
 
+def cached_list(key, loader):
+    now = time.time()
+    with _list_cache_lock:
+        cached = _list_cache.get(key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+    value = loader()
+    stored_at = time.time()
+    with _list_cache_lock:
+        expired = [item for item, (expires, _) in _list_cache.items() if expires <= stored_at]
+        for item in expired:
+            _list_cache.pop(item, None)
+        _list_cache[key] = (stored_at + LIST_CACHE_TTL, value)
+    return value
+
+
 def fetch_search_results(query, lang):
-    html = fetch_html(
-        RESULTS_URL,
-        {"lang": lang, "query": query},
-        "Einthusan returned an empty search page.",
-    )
-    results, _has_next = parse_movie_list_html(
-        html, "Search results HTML did not contain movie listings."
-    )
-    return rank_results(results, query)
+    def load():
+        html = fetch_html(
+            RESULTS_URL,
+            {"lang": lang, "query": query},
+            "Einthusan returned an empty search page.",
+        )
+        results, _has_next = parse_movie_list_html(
+            html, "Search results HTML did not contain movie listings."
+        )
+        return rank_results(results, query)
+
+    return cached_list(("search", lang, query), load)
 
 
 def fetch_latest_results(lang, page):
-    html = fetch_html(
-        RESULTS_URL,
-        {"lang": lang, "find": "Recent", "page": page},
-        "Einthusan returned an empty latest page.",
-    )
-    return parse_movie_list_html(
-        html, "Latest results HTML did not contain movie listings."
-    )
+    def load():
+        html = fetch_html(
+            RESULTS_URL,
+            {"lang": lang, "find": "Recent", "page": page},
+            "Einthusan returned an empty latest page.",
+        )
+        return parse_movie_list_html(
+            html, "Latest results HTML did not contain movie listings."
+        )
+
+    return cached_list(("latest", lang, page), load)
 
 
 def fetch_popularity_results(lang, tp, page):
-    html = fetch_html(
-        RESULTS_URL,
-        {
-            "lang": lang,
-            "find": "Popularity",
-            "ptype": "view",
-            "tp": tp,
-            "page": page,
-        },
-        "Einthusan returned an empty popularity page.",
-    )
-    try:
-        return parse_movie_list_html(
-            html, "Popularity results HTML did not contain movie listings."
+    def load():
+        html = fetch_html(
+            RESULTS_URL,
+            {
+                "lang": lang,
+                "find": "Popularity",
+                "ptype": "view",
+                "tp": tp,
+                "page": page,
+            },
+            "Einthusan returned an empty popularity page.",
         )
-    except ValueError:
-        # Unsupported/empty tp values (e.g. arbitrary l7d) often omit the list section.
-        return [], False
+        try:
+            return parse_movie_list_html(
+                html, "Popularity results HTML did not contain movie listings."
+            )
+        except ValueError:
+            # Unsupported/empty tp values (e.g. arbitrary l7d) often omit the list section.
+            return [], False
+
+    return cached_list(("popularity", lang, tp, page), load)
 
 
 def fetch_rating_results(lang, filters, page):
-    html = fetch_html(
-        RESULTS_URL,
-        {
-            "lang": lang,
-            "find": "Rating",
-            **filters,
-            "page": page,
-        },
-        "Einthusan returned an empty rating page.",
-    )
-    try:
-        return parse_movie_list_html(
-            html, "Rating results HTML did not contain movie listings."
+    def load():
+        html = fetch_html(
+            RESULTS_URL,
+            {
+                "lang": lang,
+                "find": "Rating",
+                **filters,
+                "page": page,
+            },
+            "Einthusan returned an empty rating page.",
         )
-    except ValueError:
-        return [], False
+        try:
+            return parse_movie_list_html(
+                html, "Rating results HTML did not contain movie listings."
+            )
+        except ValueError:
+            return [], False
+
+    return cached_list(("rating", lang, page, tuple(sorted(filters.items()))), load)
 
 
 def fetch_featured_results(lang):
-    html = fetch_html(
-        BROWSE_URL,
-        {"lang": lang},
-        "Einthusan returned an empty browse page.",
-    )
-    return parse_featured_html(html)
+    def load():
+        html = fetch_html(
+            BROWSE_URL,
+            {"lang": lang},
+            "Einthusan returned an empty browse page.",
+        )
+        return parse_featured_html(html)
+
+    return cached_list(("featured", lang), load)
 
 
 def signed_mp4_from_link(raw_link):
@@ -915,13 +1043,78 @@ def resolve_signed_url(movie_id, force_refresh=False):
     return url
 
 
-def open_cdn_stream(movie_id, range_header):
+def valid_cdn_path(path):
+    if not isinstance(path, str) or not path or len(path) > 1024:
+        return False
+    if not path.startswith("/") or path.startswith("//"):
+        return False
+    if any(segment == ".." for segment in path.split("/")):
+        return False
+    for char in path:
+        if char in "\\?#\r\n\x00 @":
+            return False
+        if ord(char) < 32 or ord(char) == 127:
+            return False
+    return True
+
+
+def signed_url_from_parts(path, expires_raw, signature):
+    if not expires_raw.isdigit() or len(expires_raw) > 12:
+        raise ValueError("Invalid video URL.")
+    if not _MD5_RE.fullmatch(signature):
+        raise ValueError("Invalid video URL.")
+    if not valid_cdn_path(path):
+        raise ValueError("Invalid video URL.")
+    signed = urlunparse(
+        (
+            "https",
+            CDN_HOSTS[0],
+            path,
+            "",
+            urlencode({"e": expires_raw, "md5": signature}),
+            "",
+        )
+    )
+    return signed, int(expires_raw)
+
+
+def ticket_from_request():
+    expires_raw = (request.args.get("e") or "").strip()
+    signature = (request.args.get("md5") or "").strip()
+    path = request.args.get("path") or ""
+    if not expires_raw and not signature and not path:
+        return None
+    if not expires_raw or not signature or not path:
+        raise ValueError("Invalid video URL.")
+    return signed_url_from_parts(path, expires_raw, signature)
+
+
+def stream_src_for(movie_id, signed_url):
+    parsed = urlparse(signed_url)
+    query = parse_qs(parsed.query)
+    expires_raw = (query.get("e") or [""])[0]
+    signature = (query.get("md5") or [""])[0]
+    signed_url_from_parts(parsed.path, expires_raw, signature)
+    return "/api/stream/{}?{}".format(
+        quote(movie_id),
+        urlencode({"e": expires_raw, "md5": signature, "path": parsed.path}),
+    )
+
+
+def open_cdn_stream(movie_id, range_header, preset=None):
     headers_base = {
         "User-Agent": REQUEST_HEADERS["User-Agent"],
         "Referer": f"{EINTHUSAN_ORIGIN}/",
         "Accept": "*/*",
     }
-    url = resolve_signed_url(movie_id)
+    preset_url = None
+    preset_expires = None
+    if preset:
+        preset_url, preset_expires = preset
+    if preset_url and preset_expires > time.time() + SIGNED_URL_SKEW_SECONDS:
+        url = preset_url
+    else:
+        url = resolve_signed_url(movie_id, force_refresh=bool(preset_url))
     refreshed = False
     while True:
         last_response = None
@@ -931,7 +1124,7 @@ def open_cdn_stream(movie_id, range_header):
             if range_header:
                 headers["Range"] = range_header
             try:
-                response = requests.get(
+                response = http_session().get(
                     candidate,
                     headers=headers,
                     stream=True,
@@ -964,6 +1157,21 @@ def open_cdn_stream(movie_id, range_header):
         if last_response is not None:
             return last_response
         raise requests.RequestException("Failed to reach the video CDN.")
+
+
+def json_response(payload, status=200, cache=False):
+    response = jsonify(payload)
+    response.status_code = status
+    if cache and status < 400:
+        response.headers["Cache-Control"] = JSON_CACHE_CONTROL
+    return response
+
+
+def no_store(payload, status):
+    response = jsonify(payload)
+    response.status_code = status
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def parse_language():
@@ -1022,7 +1230,7 @@ def featured():
         return jsonify({"results": [], "error": str(exc)}), 502
 
     enrich_movie_posters(results, lang)
-    return jsonify({"results": results})
+    return json_response({"results": results}, cache=True)
 
 
 @app.route("/api/latest")
@@ -1047,13 +1255,14 @@ def latest():
         return jsonify({"results": [], "error": str(exc)}), 502
 
     enrich_movie_posters(results, lang)
-    return jsonify(
+    return json_response(
         {
             "results": results,
             "page": page,
             "has_next": has_next,
             "has_prev": page > 1,
-        }
+        },
+        cache=True,
     )
 
 
@@ -1082,14 +1291,15 @@ def top():
         return jsonify({"results": [], "error": str(exc)}), 502
 
     enrich_movie_posters(results, lang)
-    return jsonify(
+    return json_response(
         {
             "results": results,
             "page": page,
             "has_next": has_next,
             "has_prev": page > 1,
             "tp": tp,
-        }
+        },
+        cache=True,
     )
 
 
@@ -1118,14 +1328,15 @@ def pick():
         return jsonify({"results": [], "error": str(exc)}), 502
 
     enrich_movie_posters(results, lang)
-    return jsonify(
+    return json_response(
         {
             "results": results,
             "page": page,
             "has_next": has_next,
             "has_prev": page > 1,
             **filters,
-        }
+        },
+        cache=True,
     )
 
 
@@ -1147,7 +1358,7 @@ def search():
         return jsonify({"results": [], "error": str(exc)}), 502
 
     enrich_movie_posters(results, lang)
-    return jsonify({"results": results})
+    return json_response({"results": results}, cache=True)
 
 
 @app.route("/api/tmdb/credits/<int:tmdb_id>")
@@ -1155,9 +1366,10 @@ def tmdb_credits(tmdb_id):
     if tmdb_id < 1:
         return jsonify({"credits": [], "error": "Invalid id."}), 400
     if not tmdb_configured():
-        return jsonify({"credits": []})
-    if tmdb_id in _tmdb_credits_cache:
-        return jsonify({"credits": _tmdb_credits_cache[tmdb_id]})
+        return json_response({"credits": []}, cache=True)
+    with _tmdb_lock:
+        if tmdb_id in _tmdb_credits_cache:
+            return json_response({"credits": _tmdb_credits_cache[tmdb_id]}, cache=True)
 
     credits = []
     try:
@@ -1166,25 +1378,50 @@ def tmdb_credits(tmdb_id):
     except (requests.RequestException, ValueError, TypeError, KeyError):
         credits = []
 
-    _tmdb_credits_cache[tmdb_id] = credits
-    return jsonify({"credits": credits})
+    with _tmdb_lock:
+        if tmdb_id not in _tmdb_credits_cache:
+            _tmdb_credits_cache[tmdb_id] = credits
+            try:
+                save_tmdb_cache()
+            except OSError:
+                pass
+        else:
+            credits = _tmdb_credits_cache[tmdb_id]
+    return json_response({"credits": credits}, cache=True)
 
 
 @app.route("/api/stream/<movie_id>")
 def stream_movie(movie_id):
     if not MOVIE_ID_RE.fullmatch(movie_id):
-        return jsonify({"error": "Invalid movie id."}), 400
+        return no_store({"error": "Invalid movie id."}, 400)
+
+    if request.args.get("ticket") == "1":
+        try:
+            src = stream_src_for(movie_id, resolve_signed_url(movie_id))
+        except ValueError:
+            return no_store({"error": "Video file was not found on the CDN."}, 404)
+        except requests.RequestException:
+            return no_store({"error": "Failed to reach the video CDN."}, 502)
+        return no_store({"src": src}, 200)
 
     try:
-        upstream = open_cdn_stream(movie_id, request.headers.get("Range"))
+        preset = ticket_from_request()
     except ValueError:
-        return jsonify({"error": "Video file was not found on the CDN."}), 404
+        return no_store({"error": "Invalid video URL."}, 400)
+
+    download = request.args.get("download") == "1"
+    range_header = request.headers.get("Range")
+
+    try:
+        upstream = open_cdn_stream(movie_id, range_header, preset)
+    except ValueError:
+        return no_store({"error": "Video file was not found on the CDN."}, 404)
     except requests.RequestException:
-        return jsonify({"error": "Failed to reach the video CDN."}), 502
+        return no_store({"error": "Failed to reach the video CDN."}, 502)
 
     if upstream.status_code not in (200, 206, 416):
         upstream.close()
-        return jsonify({"error": "Video file was not found on the CDN."}), 404
+        return no_store({"error": "Video file was not found on the CDN."}, 404)
 
     response_headers = {}
     for key, value in upstream.headers.items():
@@ -1195,7 +1432,7 @@ def stream_movie(movie_id):
         response_headers["Accept-Ranges"] = "bytes"
     if "content-type" not in lower_keys:
         response_headers["Content-Type"] = "video/mp4"
-    if request.args.get("download") == "1":
+    if download:
         raw_name = UNSAFE_FILENAME_RE.sub("", (request.args.get("filename") or "").strip()).strip(" .")
         if not raw_name:
             raw_name = f"D{movie_id}"
@@ -1207,6 +1444,7 @@ def stream_movie(movie_id):
         response_headers["Content-Disposition"] = (
             f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(raw_name)}'
         )
+    response_headers["Cache-Control"] = "no-store"
 
     def generate():
         try:
@@ -1220,8 +1458,9 @@ def stream_movie(movie_id):
         stream_with_context(generate()),
         status=upstream.status_code,
         headers=response_headers,
+        direct_passthrough=True,
     )
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=True, threaded=True)
+    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)

@@ -16,19 +16,40 @@ class DownloadButton extends VjsButton {
     this.controlText("Download");
   }
 
-  handleClick() {
+  async handleClick() {
     if (!currentMovie || !currentMovie.id) {
       return;
     }
-    const filename = downloadFilename(currentMovie);
-    const params = new URLSearchParams({ download: "1", filename });
-    const link = document.createElement("a");
-    link.href = `${proxyUrl(currentMovie.id)}?${params}`;
-    link.download = filename;
-    link.rel = "noopener";
-    document.body.append(link);
-    link.click();
-    link.remove();
+    const movie = currentMovie;
+    if (typeof window.showSaveFilePicker !== "function") {
+      fallbackDownload(movie);
+      return;
+    }
+    let handle;
+    try {
+      handle = await window.showSaveFilePicker({
+        suggestedName: downloadFilename(movie),
+        types: [
+          {
+            description: "MP4 video",
+            accept: { "video/mp4": [".mp4"] },
+          },
+        ],
+      });
+    } catch (error) {
+      if (error && error.name === "AbortError") {
+        return;
+      }
+      fallbackDownload(movie);
+      return;
+    }
+    setStatus("Downloading…");
+    try {
+      await writeDownload(handle, await playbackSrc(movie.id));
+      setStatus("");
+    } catch {
+      setStatus("Download failed.", true);
+    }
   }
 }
 
@@ -142,7 +163,7 @@ let playbillCreditActive = 0;
 let playbillCreditTimer = 0;
 let playbillCreditFadeTimer = 0;
 let playbillCreditFetch = 0;
-let usingProxy = false;
+let playbackRequest = 0;
 let lastResults = [];
 let lastSearchQuery = "";
 let currentTab = "home";
@@ -213,6 +234,50 @@ function tpFromCalendar(month, year) {
 
 function proxyUrl(movieId) {
   return `/api/stream/${encodeURIComponent(movieId)}`;
+}
+
+function fallbackDownload(movie) {
+  const filename = downloadFilename(movie);
+  const params = new URLSearchParams({ download: "1", filename });
+  const link = document.createElement("a");
+  link.href = `${proxyUrl(movie.id)}?${params}`;
+  link.download = filename;
+  link.rel = "noopener";
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+async function playbackSrc(movieId) {
+  const response = await fetch(`${proxyUrl(movieId)}?ticket=1`);
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok || !payload || !payload.src) {
+    throw new Error(payload && payload.error ? payload.error : "Video failed to load.");
+  }
+  return payload.src;
+}
+
+async function writeDownload(handle, src) {
+  const response = await fetch(src);
+  if (!response.ok || !response.body) {
+    throw new Error("Download failed.");
+  }
+  const writable = await handle.createWritable();
+  try {
+    await response.body.pipeTo(writable);
+  } catch (error) {
+    try {
+      await writable.abort();
+    } catch {
+      // pipeTo already aborts the file stream when the download fails.
+    }
+    throw error;
+  }
 }
 
 function downloadFilename(movie) {
@@ -399,7 +464,6 @@ function placePlayerInVisibleList() {
 
 function playMovie(movie) {
   currentMovie = movie;
-  usingProxy = true;
   document.body.classList.add("is-playing");
   playerPanel.classList.remove("animation-done");
   playerPanel.classList.add("is-active");
@@ -413,7 +477,23 @@ function playMovie(movie) {
     nowPlaying.append(ratingsBlock);
   }
   highlightSelected(movie.id);
-  startPlayback(proxyUrl(movie.id));
+  if (!player.paused()) {
+    player.pause();
+  }
+  const requestId = ++playbackRequest;
+  playbackSrc(movie.id)
+    .then((src) => {
+      if (requestId !== playbackRequest) {
+        return;
+      }
+      startPlayback(src);
+    })
+    .catch(() => {
+      if (requestId !== playbackRequest) {
+        return;
+      }
+      setStatus("Video failed to load.", true);
+    });
   requestAnimationFrame(() => {
     placePlayerInVisibleList();
     playerPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -1322,11 +1402,6 @@ document.addEventListener("keydown", (event) => {
 
 player.on("error", () => {
   if (!currentMovie || !player.currentSrc()) {
-    return;
-  }
-  if (!usingProxy) {
-    usingProxy = true;
-    startPlayback(proxyUrl(currentMovie.id));
     return;
   }
   setStatus("Video failed to load.", true);
